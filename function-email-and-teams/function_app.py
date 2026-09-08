@@ -37,6 +37,8 @@ Environment variables required (set in Settings → Environment Variables → Ap
   GRAPH_CLIENT_ID           - App registration client ID
   GRAPH_CLIENT_SECRET       - App registration client secret value
   SUPPORT_MAILBOX_USER_ID   - Object ID of the support mailbox user in Entra ID
+  SUPPORT_MAILBOX_ADDRESS   - Email address of the support mailbox (e.g. "support@yourdomain.com");
+                              used to ignore the mailbox's own replies and prevent reply loops
   WEBHOOK_URL               - Public HTTPS URL of webhook_receiver function (with function key)
   GRAPH_CLIENT_STATE        - Random shared secret for notification validation
   COSMOS_CONNECTION_STRING  - Full Cosmos DB connection string (for change feed trigger)
@@ -653,8 +655,13 @@ def _process_email_notification(resource_path):
     )
     received = message.get("receivedDateTime", "")
 
-    support_addr = os.environ.get("SUPPORT_MAILBOX_ADDRESS", "it-support@ctrl-alt-sweets.com").lower()
-    if sender_addr.lower() == support_addr:
+    support_addr = os.environ.get("SUPPORT_MAILBOX_ADDRESS", "").strip().lower()
+    if not support_addr:
+        logging.warning(
+            "webhook_receiver: SUPPORT_MAILBOX_ADDRESS is not set; "
+            "self-sent replies cannot be filtered and may cause reply loops"
+        )
+    elif sender_addr.lower() == support_addr:
         logging.info(f"webhook_receiver: ignoring self-sent email from {sender_addr}")
         return
 
