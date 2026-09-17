@@ -6,7 +6,7 @@ A unified Function App containing the full pipeline plus email integration:
   PART 1 (Existing Pipeline):
     Blob Storage (ingest) → Azure OpenAI (classify) → Cosmos DB (persist)
 
-  PART 2 (Email Integration — Course 1 Video Demo):
+  PART 2 (Email Integration — Course 2 bonus video demos):
     M365 Mailbox → Graph webhook → Blob Storage → [triggers Part 1] → Graph reply
 
 Functions registered in this app:
@@ -28,8 +28,10 @@ Environment variables required (set in Settings → Environment Variables → Ap
   FOUNDRY_DEPLOYMENT   - your deployment name (e.g. "gpt-5-mini")
   COSMOS_ENDPOINT           - e.g. https://your-cosmos.documents.azure.com:443/
   COSMOS_KEY                - from Keys blade in Azure Portal
-  COSMOS_DATABASE           - e.g. "SupportDB"
-  COSMOS_CONTAINER          - e.g. "Tickets"
+  COSMOS_DATABASE           - e.g. "smart-support"; also resolves %COSMOS_DATABASE% on
+                              the reply_sender trigger binding
+  COSMOS_CONTAINER          - e.g. "processed-tickets"; also resolves %COSMOS_CONTAINER%
+                              on the reply_sender trigger binding
   EMAILSTORAGE_CONNECTION   - connection string for the blob storage account (in storage account Keys)
 
   --- Graph email integration ---
@@ -190,7 +192,6 @@ def call_llm(client: OpenAI, ticket_text: str, deployment_name: str) -> TicketAn
             {"role": "user", "content": ticket_text},
         ],
         response_format=TicketAnalysis,
-        max_completion_tokens=2000,   # Keep tight but leave enough for reasoning tokens.
     )
 
     result = completion.choices[0].message.parsed
@@ -223,6 +224,10 @@ def process_support_ticket(myblob: func.InputStream):
     """
     blob_name = myblob.name or "unknown"
     logging.info(f"[INGEST] Processing blob: {blob_name} ({myblob.length} bytes)")
+
+    # ---- Step 0: Ignore anything that is not a ticket ----
+    # The email webhook writes a .meta.json sidecar next to every .txt ticket,
+    # and the blob trigger fires for both. Only the .txt is a ticket.
     if not blob_name.lower().endswith(".txt"):
         logging.info(f"[INGEST] Skipping non-.txt file: {blob_name}")
         return
@@ -305,7 +310,7 @@ def process_support_ticket(myblob: func.InputStream):
 
 
 # ===================================================================
-# PART 2: GRAPH EMAIL INTEGRATION (Course 1 Video Demo)
+# PART 2: GRAPH EMAIL INTEGRATION (Course 2 bonus video demos)
 # ===================================================================
 # These functions connect a Microsoft 365 mailbox to the pipeline above,
 # closing the loop from inbound email to AI-generated reply.
@@ -318,8 +323,8 @@ def process_support_ticket(myblob: func.InputStream):
 #
 # The .meta.json sidecar stores Graph-specific identifiers (messageId,
 # conversationId) that reply_sender needs to thread the reply correctly.
-# The blob trigger ignores .meta.json files because process_support_ticket
-# only reads .txt content.
+# The blob trigger fires for the sidecar too, so process_support_ticket
+# skips any blob whose name doesn't end in .txt (see Step 0 there).
 # ===================================================================
 
 
@@ -516,15 +521,11 @@ def _save_subscription_id(subscription_id):
 #        - {messageId}.meta.json → sidecar with Graph IDs for reply threading
 #
 # Note on .meta.json and the blob trigger:
-#   The blob trigger fires for BOTH .txt and .meta.json uploads. However,
-#   process_support_ticket reads the blob content as UTF-8 text and sends
-#   it to the LLM. The .meta.json blob will be processed by the LLM as
-#   a "ticket" — it will produce a nonsensical analysis. This is acceptable
-#   for the demo because:
-#     1. The resulting Cosmos document is harmless (garbage category/sentiment)
-#     2. reply_sender won't find a matching .meta.json for a .meta.json source
-#        blob, so no reply email is sent
-#   For production, add a filename filter (e.g., skip if not .txt).
+#   The blob trigger fires for BOTH uploads, the .txt and the .meta.json.
+#   Only the .txt is a ticket, so process_support_ticket checks the file
+#   extension first and returns early on anything else (Step 0 there).
+#   Without that check the sidecar would be sent to the LLM as if it were
+#   a support ticket, which costs tokens and writes a junk Cosmos document.
 # ---------------------------------------------------------------------------
 
 
@@ -756,6 +757,10 @@ def _strip_html(html):
 #   2. The .meta.json sidecar blob written by webhook_receiver
 #   3. The Graph messageId inside the sidecar, used for the reply API
 #
+# The database and container names come from app settings via the
+# %COSMOS_DATABASE% / %COSMOS_CONTAINER% binding expressions, so this
+# trigger watches exactly the container the pipeline writes to.
+#
 # COSMOS_CONNECTION_STRING is required here because the change feed
 # trigger binding uses a connection string (not endpoint + key).
 # This is separate from the COSMOS_ENDPOINT/COSMOS_KEY used by the
@@ -763,10 +768,21 @@ def _strip_html(html):
 # ---------------------------------------------------------------------------
 
 
+# NOTE on the %COSMOS_CONTAINER% / %COSMOS_DATABASE% syntax:
+#   Percent signs tell the Functions runtime to resolve these from app
+#   settings, the same two settings the pipeline's Cosmos SDK calls use. That
+#   keeps the trigger and the writer pointed at one place, so renaming the
+#   database or container is an app-setting change instead of a code change.
+#   Curly braces are the other binding syntax and mean something different:
+#   they pull values from the trigger payload at runtime.
+#   The connection property is the exception. It is always an app setting
+#   name, so it takes no percent signs.
+#   If either setting is missing, the trigger can't resolve and reply_sender
+#   never starts, so check these first when replies stop arriving.
 @app.cosmos_db_trigger(
     arg_name="documents",
-    container_name="processed-tickets",
-    database_name="smart-support",
+    container_name="%COSMOS_CONTAINER%",
+    database_name="%COSMOS_DATABASE%",
     connection="COSMOS_CONNECTION_STRING",
     lease_container_name="leases",
     create_lease_container_if_not_exists=True,
